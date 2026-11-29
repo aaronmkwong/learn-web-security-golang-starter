@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime"
 	"os"
 	"path/filepath"
 	"strings"
@@ -96,6 +95,7 @@ func ExtractTaxDocumentArchive(
 	importDirectory := filepath.Join(extractionDirectory, identifier.String())
 	plannedEntries := make([]plannedArchiveEntry, 0, len(archiveReader.File))
 
+	// Planning phase: validate and prepare all entries before writing anything.
 	for _, entry := range archiveReader.File {
 		entryDestination := filepath.Join(importDirectory, entry.Name)
 
@@ -147,12 +147,23 @@ func ExtractTaxDocumentArchive(
 			}
 		}
 
-		contentType := mime.TypeByExtension(filepath.Ext(entry.Name))
-		if contentType == "" {
-			contentType = "application/octet-stream"
+		// Detect and validate using the same helper as individual uploads.
+		// Preserve the ZIP filename and storage path regardless of detected type.
+		contentType, _, supported := detectDocumentType(entryContents)
+		if !supported {
+			return ExtractedTaxDocumentArchive{}, &ArchiveImportError{
+				Message: fmt.Sprintf(
+					"Archive contains an unsupported document type: %s",
+					filepath.Base(entry.Name),
+				),
+				StatusCode: 400,
+			}
 		}
 
-		storedContents, encrypted, err := encryptDocument(entryContents, encryptionKeyring)
+		storedContents, encrypted, err := encryptDocument(
+			entryContents,
+			encryptionKeyring,
+		)
 		if err != nil {
 			return ExtractedTaxDocumentArchive{}, err
 		}
@@ -189,9 +200,11 @@ func ExtractTaxDocumentArchive(
 		return archive, nil
 	}
 
+	// Writing phase: reached only after every document passes validation.
 	if err := os.MkdirAll(importDirectory, 0o755); err != nil {
 		return ExtractedTaxDocumentArchive{}, fmt.Errorf(
-			"create archive import directory: %w", err,
+			"create archive import directory: %w",
+			err,
 		)
 	}
 
@@ -207,28 +220,12 @@ func ExtractTaxDocumentArchive(
 			return discardArchiveAfterWriteFailure(archive, err)
 		}
 
-		fileMode := os.FileMode(0o644)
-		fileFlags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
-
-		if entry.encrypted {
-			fileMode = 0o600
-			fileFlags = os.O_WRONLY | os.O_CREATE | os.O_EXCL
-		}
-
-		file, err := os.OpenFile(entry.destination, fileFlags, fileMode)
-		if err != nil {
+		if err := writeDocument(
+			entry.destination,
+			entry.contents,
+			entry.encrypted,
+		); err != nil {
 			return discardArchiveAfterWriteFailure(archive, err)
-		}
-
-		_, writeErr := file.WriteString(entry.contents)
-		closeErr := file.Close()
-
-		if writeErr != nil {
-			return discardArchiveAfterWriteFailure(archive, writeErr)
-		}
-
-		if closeErr != nil {
-			return discardArchiveAfterWriteFailure(archive, closeErr)
 		}
 	}
 
