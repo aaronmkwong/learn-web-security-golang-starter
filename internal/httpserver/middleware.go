@@ -9,6 +9,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -247,4 +248,57 @@ func boolToInt64(value bool) int64 {
 		return 1
 	}
 	return 0
+}
+
+
+func sameOrigin(appOrigin string, renderer *templates.Renderer) middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(responseWriter http.ResponseWriter, request *http.Request) {
+			// Only validate POST requests
+			if request.Method != http.MethodPost {
+				next.ServeHTTP(responseWriter, request)
+				return
+			}
+
+			var requestOrigin string
+
+			// Check whether the Origin header is present
+			if origin, exists := request.Header["Origin"]; exists {
+				// Require exactly one Origin value
+				if len(origin) == 1 {
+					requestOrigin = origin[0]
+				}
+			} else if referer := request.Header.Get("Referer"); referer != "" {
+				// Fall back to Referer only when Origin is absent
+				parsedReferer, err := url.Parse(referer)
+				if err == nil &&
+					parsedReferer.IsAbs() &&
+					(parsedReferer.Scheme == "http" || parsedReferer.Scheme == "https") &&
+					parsedReferer.Host != "" &&
+					parsedReferer.User == nil {
+					requestOrigin = parsedReferer.Scheme + "://" + parsedReferer.Host
+				}
+			}
+
+			// Reject missing or untrusted origins
+			if requestOrigin == "" || requestOrigin != appOrigin {
+				if err := httpx.RespondWithErrorPage(
+					responseWriter,
+					renderer,
+					http.StatusForbidden,
+					"Forbidden",
+					"Request origin is not trusted",
+				); err != nil {
+					http.Error(
+						responseWriter,
+						http.StatusText(http.StatusForbidden),
+						http.StatusForbidden,
+					)
+				}
+				return
+			}
+
+			next.ServeHTTP(responseWriter, request)
+		})
+	}
 }
