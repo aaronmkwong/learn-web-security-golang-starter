@@ -1,3 +1,4 @@
+
 package checkout
 
 import (
@@ -63,15 +64,18 @@ func (handler *Handler) Page(responseWriter http.ResponseWriter, request *http.R
 	if !ok {
 		return
 	}
+
 	items, err := handler.cartStore.ListItems(request.Context(), current.User.ID)
 	if err != nil {
 		handler.internalError(responseWriter, request, err)
 		return
 	}
+
 	if len(items) == 0 || firstUnavailable(items) != nil {
 		http.Redirect(responseWriter, request, "/cart", http.StatusFound)
 		return
 	}
+
 	if err := handler.renderPage(responseWriter, http.StatusOK, current, items, ""); err != nil {
 		handler.internalError(responseWriter, request, err)
 	}
@@ -82,27 +86,40 @@ func (handler *Handler) Submit(responseWriter http.ResponseWriter, request *http
 	if !ok {
 		return
 	}
+
+	// Verify the CSRF token before processing the checkout.
+	csrfToken := request.FormValue("csrfToken")
+	if !sessions.CSRFTokensMatch(current.Session.CSRFToken, csrfToken) {
+		http.Error(responseWriter, "Forbidden", http.StatusForbidden)
+		return
+	}
+
 	items, err := handler.cartStore.ListItems(request.Context(), current.User.ID)
 	if err != nil {
 		handler.internalError(responseWriter, request, err)
 		return
 	}
+
 	if len(items) == 0 {
 		http.Redirect(responseWriter, request, "/cart", http.StatusFound)
 		return
 	}
+
 	if unavailableItem := firstUnavailable(items); unavailableItem != nil {
 		handler.renderCheckoutError(responseWriter, request, http.StatusConflict, current, items, unavailableItem.Name+" is no longer available in the requested quantity. Update your cart before checking out.")
 		return
 	}
+
 	shippingDetails, valid := handler.parseCheckoutForm(responseWriter, request)
 	if !valid {
 		return
 	}
+
 	if shippingDetails.Name == "" || shippingDetails.Address == "" || shippingDetails.City == "" || shippingDetails.Region == "" || shippingDetails.PostalCode == "" {
 		handler.renderCheckoutError(responseWriter, request, http.StatusBadRequest, current, items, "All shipping fields are required")
 		return
 	}
+
 	_, err = acorn.Reserve(request.Context(), acorn.Request{
 		Name:       shippingDetails.Name,
 		Address:    shippingDetails.Address,
@@ -114,19 +131,23 @@ func (handler *Handler) Submit(responseWriter http.ResponseWriter, request *http
 		handler.internalError(responseWriter, request, err)
 		return
 	}
+
 	items, err = handler.cartStore.ListItems(request.Context(), current.User.ID)
 	if err != nil {
 		handler.internalError(responseWriter, request, err)
 		return
 	}
+
 	if len(items) == 0 {
 		http.Redirect(responseWriter, request, "/cart", http.StatusFound)
 		return
 	}
+
 	if unavailableItem := firstUnavailable(items); unavailableItem != nil {
 		handler.renderCheckoutError(responseWriter, request, http.StatusConflict, current, items, unavailableItem.Name+" is no longer available in the requested quantity. Update your cart before checking out.")
 		return
 	}
+
 	order, err := handler.orderStore.CreateFromCart(request.Context(), current.User.ID, items, shippingDetails, checkoutAdminNotes, handler.keyring)
 	if errors.Is(err, orders.ErrInsufficientInventory) {
 		currentItems, listErr := handler.cartStore.ListItems(request.Context(), current.User.ID)
@@ -134,13 +155,16 @@ func (handler *Handler) Submit(responseWriter http.ResponseWriter, request *http
 			handler.internalError(responseWriter, request, listErr)
 			return
 		}
+
 		handler.renderCheckoutError(responseWriter, request, http.StatusConflict, current, currentItems, orders.InsufficientInventoryMessage)
 		return
 	}
+
 	if err != nil {
 		handler.internalError(responseWriter, request, err)
 		return
 	}
+
 	_ = handler.logger.Event("checkout_started", map[string]any{
 		"userId":             current.User.ID,
 		"email":              current.User.Email,
@@ -153,6 +177,7 @@ func (handler *Handler) Submit(responseWriter http.ResponseWriter, request *http
 		"shippingPostalCode": shippingDetails.PostalCode,
 		"adminNotes":         checkoutAdminNotes,
 	})
+
 	http.Redirect(responseWriter, request, pawpal.CreateCheckoutURL(order.ID), http.StatusFound)
 }
 
@@ -161,26 +186,31 @@ func (handler *Handler) Processing(responseWriter http.ResponseWriter, request *
 	if !ok {
 		return
 	}
+
 	orderID, valid := httpx.ParseSafeInteger(request.PathValue("orderId"))
 	if !valid {
 		handler.orderNotFound(responseWriter)
 		return
 	}
+
 	order, found, err := handler.orderStore.FindByID(request.Context(), orderID)
 	if err != nil {
 		handler.internalError(responseWriter, request, err)
 		return
 	}
+
 	if !found || order.UserID != current.User.ID {
 		handler.orderNotFound(responseWriter)
 		return
 	}
+
 	view := processingPageView{
 		Title:       "PawPal Processing",
 		OrderID:     order.ID,
 		CSPNonce:    httpx.CSPNonce(request.Context()),
 		DisplayName: current.User.DisplayName,
 	}
+
 	if err := handler.renderer.Render(responseWriter, http.StatusOK, "pawpal-processing", view); err != nil {
 		handler.internalError(responseWriter, request, err)
 	}
@@ -189,14 +219,17 @@ func (handler *Handler) Processing(responseWriter http.ResponseWriter, request *
 func (handler *Handler) parseCheckoutForm(responseWriter http.ResponseWriter, request *http.Request) (orders.ShippingDetails, bool) {
 	fieldNames := []string{"shippingName", "shippingAddress", "shippingCity", "shippingRegion", "shippingPostalCode"}
 	fieldValues := make(map[string]string, len(fieldNames))
+
 	for _, fieldName := range fieldNames {
 		fieldValue, err := httpx.FormValue(request, fieldName)
 		if err != nil {
 			handler.errorPage(responseWriter, http.StatusBadRequest, "Invalid Request", "The submitted form is invalid.")
 			return orders.ShippingDetails{}, false
 		}
+
 		fieldValues[fieldName] = fieldValue
 	}
+
 	return orders.ShippingDetails{
 		Name:       strings.TrimSpace(fieldValues["shippingName"]),
 		Address:    strings.TrimSpace(fieldValues["shippingAddress"]),
@@ -229,6 +262,7 @@ func (handler *Handler) requireAuth(responseWriter http.ResponseWriter, request 
 		handler.internalError(responseWriter, request, err)
 		return accounts.CurrentSession{}, false
 	}
+
 	return current, found
 }
 
@@ -253,6 +287,6 @@ func firstUnavailable(items []cart.Item) *cart.Item {
 			return &items[itemIndex]
 		}
 	}
+
 	return nil
 }
-
