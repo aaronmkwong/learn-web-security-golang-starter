@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/joho/godotenv"
 )
 
 const (
@@ -28,6 +30,7 @@ const (
 
 type Config struct {
 	PawPalAPIKey               string
+	DownloadSigningKey         [32]byte
 	AppOrigin                  string
 	Port                       int
 	DatabasePath               string
@@ -44,15 +47,55 @@ type AttackerLabConfig struct {
 }
 
 func Load(workingDirectory string) (Config, error) {
-	return Parse(processEnvironment(), workingDirectory)
+	environment, err := loadEnvironment(workingDirectory)
+	if err != nil {
+		return Config{}, err
+	}
+	return Parse(environment, workingDirectory)
 }
 
 func LoadAttackerLab(workingDirectory string) (AttackerLabConfig, error) {
-	return ParseAttackerLab(processEnvironment())
+	environment, err := loadEnvironment(workingDirectory)
+	if err != nil {
+		return AttackerLabConfig{}, err
+	}
+	return ParseAttackerLab(environment)
+}
+
+func loadEnvironment(workingDirectory string) (map[string]string, error) {
+	environment := make(map[string]string)
+
+	envFile := filepath.Join(workingDirectory, ".env")
+
+	fileEnvironment, err := godotenv.Read(envFile)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("load .env file: %w", err)
+	}
+
+	for name, value := range fileEnvironment {
+		environment[name] = value
+	}
+
+	// System environment variables override .env values.
+	for name, value := range processEnvironment() {
+		environment[name] = value
+	}
+
+	return environment, nil
 }
 
 func Parse(environment map[string]string, workingDirectory string) (Config, error) {
 	pawPalAPIKey, err := requiredValue(environment, "PAWPAL_API_KEY")
+	if err != nil {
+		return Config{}, err
+	}
+
+	downloadSigningKeyValue, err := requiredValue(environment, "DOWNLOAD_SIGNING_KEY")
+	if err != nil {
+		return Config{}, err
+	}
+
+	downloadSigningKey, err := parseDownloadSigningKey(downloadSigningKeyValue)
 	if err != nil {
 		return Config{}, err
 	}
@@ -87,6 +130,7 @@ func Parse(environment map[string]string, workingDirectory string) (Config, erro
 
 	return Config{
 		PawPalAPIKey:               pawPalAPIKey,
+		DownloadSigningKey:         downloadSigningKey,
 		AppOrigin:                  appOrigin,
 		Port:                       port,
 		DatabasePath:               databasePath,
@@ -136,6 +180,14 @@ func requiredValue(environment map[string]string, name string) (string, error) {
 	return value, nil
 }
 
+func parseDownloadSigningKey(value string) ([32]byte, error) {
+	decoded, err := hex.DecodeString(value)
+	if err != nil || len(decoded) != 32 {
+		return [32]byte{}, errors.New("DOWNLOAD_SIGNING_KEY must be exactly 64 hexadecimal characters")
+	}
+	return [32]byte(decoded), nil
+}
+
 func parseNonNegativeInteger(value, name string) (int, error) {
 	parsed, err := strconv.Atoi(value)
 	if err != nil || parsed < 0 {
@@ -166,15 +218,18 @@ func parseDelay(value string) (time.Duration, error) {
 func parseOptionalEncryptionKeys(environment map[string]string) (string, map[string][32]byte, error) {
 	_, hasActiveVersion := environment[activeEncryptionVersionEnv]
 	hasEncryptionKey := false
+
 	for name := range environment {
 		if strings.HasPrefix(name, encryptionKeyEnvPrefix) {
 			hasEncryptionKey = true
 			break
 		}
 	}
+
 	if !hasActiveVersion && !hasEncryptionKey {
 		return "", nil, nil
 	}
+
 	return parseEncryptionKeys(environment)
 }
 
@@ -183,27 +238,33 @@ func parseEncryptionKeys(environment map[string]string) (string, map[string][32]
 	if configuredVersion == "" {
 		return "", nil, fmt.Errorf("missing required environment variable: %s", activeEncryptionVersionEnv)
 	}
+
 	activeVersion, err := normalizeEncryptionVersion(configuredVersion)
 	if err != nil {
 		return "", nil, err
 	}
 
 	keys := make(map[string][32]byte)
+
 	for name, value := range environment {
 		if !strings.HasPrefix(name, encryptionKeyEnvPrefix) {
 			continue
 		}
+
 		version, err := normalizeEncryptionVersion(strings.TrimPrefix(name, encryptionKeyEnvPrefix))
 		if err != nil {
 			return "", nil, err
 		}
+
 		if _, exists := keys[version]; exists {
 			return "", nil, fmt.Errorf("duplicate encryption key version: %s", version)
 		}
+
 		key, err := parseEncryptionKey(value, name)
 		if err != nil {
 			return "", nil, err
 		}
+
 		keys[version] = key
 	}
 
@@ -227,13 +288,16 @@ func normalizeEncryptionVersion(version string) (string, error) {
 	if normalized == "" {
 		return "", fmt.Errorf("invalid encryption key version: %s", version)
 	}
+
 	for index, character := range normalized {
 		if character >= 'a' && character <= 'z' || character >= '0' && character <= '9' {
 			continue
 		}
+
 		if character != '_' || index == 0 || index == len(normalized)-1 || normalized[index-1] == '_' {
 			return "", fmt.Errorf("invalid encryption key version: %s", version)
 		}
 	}
+
 	return normalized, nil
 }
